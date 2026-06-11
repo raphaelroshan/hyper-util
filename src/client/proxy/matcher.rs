@@ -659,6 +659,69 @@ mod mac {
     }
 }
 
+/// Parse a Windows `ProxyServer` registry value and apply it to the builder.
+///
+/// The value can be in one of two formats:
+///
+/// 1. **Single proxy** (e.g. `127.0.0.1:8080`): used for both HTTP and HTTPS.
+/// 2. **Per-scheme** (e.g. `http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080`):
+///    semicolon-separated entries of `scheme=host:port`. Recognized schemes are `http`,
+///    `https`, and `socks`. A `socks` entry is used as a fallback for any scheme that
+///    does not have an explicit entry (matching WinINET semantics). Other schemes
+///    (e.g. `ftp`) are ignored.
+#[cfg(any(windows, test))]
+fn apply_windows_proxy_server(builder: &mut Builder, val: &str) {
+    // Detect per-scheme format: at least one entry contains '='.
+    let is_per_scheme = val.split(';').any(|entry| entry.contains('='));
+
+    if is_per_scheme {
+        let mut http_proxy = None;
+        let mut https_proxy = None;
+        let mut socks_proxy = None;
+
+        for entry in val.split(';') {
+            let entry = entry.trim();
+            if let Some((scheme, addr)) = entry.split_once('=') {
+                let scheme = scheme.trim().to_lowercase();
+                let addr = addr.trim();
+                if addr.is_empty() {
+                    continue;
+                }
+                match scheme.as_str() {
+                    "http" => http_proxy = Some(addr.to_owned()),
+                    "https" => https_proxy = Some(addr.to_owned()),
+                    "socks" => socks_proxy = Some(format!("socks5://{addr}")),
+                    _ => {} // ignore ftp, gopher, etc.
+                }
+            }
+        }
+
+        // socks acts as a fallback for schemes without an explicit entry
+        if builder.http.is_empty() {
+            if let Some(ref proxy) = http_proxy {
+                builder.http = proxy.clone();
+            } else if let Some(ref proxy) = socks_proxy {
+                builder.http = proxy.clone();
+            }
+        }
+        if builder.https.is_empty() {
+            if let Some(ref proxy) = https_proxy {
+                builder.https = proxy.clone();
+            } else if let Some(ref proxy) = socks_proxy {
+                builder.https = proxy.clone();
+            }
+        }
+    } else {
+        // Single proxy format (e.g. "127.0.0.1:8080")
+        if builder.http.is_empty() {
+            builder.http = val.to_owned();
+        }
+        if builder.https.is_empty() {
+            builder.https = val.to_owned();
+        }
+    }
+}
+
 #[cfg(feature = "client-proxy-system")]
 #[cfg(windows)]
 mod win {
@@ -676,12 +739,7 @@ mod win {
         }
 
         if let Ok(val) = settings.get_string("ProxyServer") {
-            if builder.http.is_empty() {
-                builder.http = val.clone();
-            }
-            if builder.https.is_empty() {
-                builder.https = val;
-            }
+            super::apply_windows_proxy_server(builder, &val);
         }
 
         if builder.no.is_empty() {
@@ -895,6 +953,133 @@ mod tests {
         assert!(matcher.contains("www.foo.bar"));
         assert!(matcher.contains("WWW.FOO.BAR"));
         assert!(matcher.contains("Www.Foo.Bar"));
+    }
+
+    // ===== Windows ProxyServer parsing tests =====
+
+    /// Helper: create a default Builder, apply a ProxyServer value, build,
+    /// and return the Matcher.
+    fn build_with_proxy_server(val: &str) -> Matcher {
+        let mut builder = Builder::default();
+        super::apply_windows_proxy_server(&mut builder, val);
+        builder.build()
+    }
+
+    #[test]
+    fn test_win_single_proxy_format() {
+        let m = build_with_proxy_server("127.0.0.1:8080");
+
+        let http = m
+            .intercept(&"http://example.com".parse().unwrap())
+            .expect("http proxy");
+        assert_eq!(http.uri().to_string(), "http://127.0.0.1:8080/");
+
+        let https = m
+            .intercept(&"https://example.com".parse().unwrap())
+            .expect("https proxy");
+        assert_eq!(https.uri().to_string(), "http://127.0.0.1:8080/");
+    }
+
+    #[test]
+    fn test_win_per_scheme_http_and_https() {
+        let m = build_with_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443");
+
+        let http = m
+            .intercept(&"http://example.com".parse().unwrap())
+            .expect("http proxy");
+        assert_eq!(http.uri().to_string(), "http://127.0.0.1:8080/");
+
+        let https = m
+            .intercept(&"https://example.com".parse().unwrap())
+            .expect("https proxy");
+        assert_eq!(https.uri().to_string(), "http://127.0.0.1:8443/");
+    }
+
+    #[test]
+    fn test_win_per_scheme_socks_only() {
+        let m = build_with_proxy_server("socks=127.0.0.1:1080");
+
+        let http = m
+            .intercept(&"http://example.com".parse().unwrap())
+            .expect("http proxy via socks");
+        assert_eq!(http.uri().to_string(), "socks5://127.0.0.1:1080/");
+
+        let https = m
+            .intercept(&"https://example.com".parse().unwrap())
+            .expect("https proxy via socks");
+        assert_eq!(https.uri().to_string(), "socks5://127.0.0.1:1080/");
+    }
+
+    #[test]
+    fn test_win_per_scheme_socks_fallback() {
+        // http has explicit entry, https should fall back to socks
+        let m = build_with_proxy_server("http=10.0.0.1:3128;socks=10.0.0.2:1080");
+
+        let http = m
+            .intercept(&"http://example.com".parse().unwrap())
+            .expect("http proxy");
+        assert_eq!(http.uri().to_string(), "http://10.0.0.1:3128/");
+
+        let https = m
+            .intercept(&"https://example.com".parse().unwrap())
+            .expect("https proxy via socks fallback");
+        assert_eq!(https.uri().to_string(), "socks5://10.0.0.2:1080/");
+    }
+
+    #[test]
+    fn test_win_per_scheme_full() {
+        let m = build_with_proxy_server(
+            "http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080",
+        );
+
+        let http = m
+            .intercept(&"http://example.com".parse().unwrap())
+            .expect("http proxy");
+        assert_eq!(http.uri().to_string(), "http://127.0.0.1:8080/");
+
+        // https has an explicit entry, so socks is not used
+        let https = m
+            .intercept(&"https://example.com".parse().unwrap())
+            .expect("https proxy");
+        assert_eq!(https.uri().to_string(), "http://127.0.0.1:8443/");
+    }
+
+    #[test]
+    fn test_win_per_scheme_ignores_unknown_schemes() {
+        let m = build_with_proxy_server("ftp=10.0.0.1:21;http=10.0.0.1:8080");
+
+        let http = m
+            .intercept(&"http://example.com".parse().unwrap())
+            .expect("http proxy");
+        assert_eq!(http.uri().to_string(), "http://10.0.0.1:8080/");
+
+        // no https or socks entry, so https should not be proxied
+        assert!(
+            m.intercept(&"https://example.com".parse().unwrap())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_win_env_overrides_not_clobbered() {
+        // If env vars already set http/https, registry values should not
+        // overwrite them.
+        let mut builder = Builder::default();
+        builder.http = "http://env-proxy:3128".into();
+        builder.https = "http://env-proxy:3129".into();
+
+        super::apply_windows_proxy_server(&mut builder, "http=10.0.0.1:8080;https=10.0.0.1:8443");
+        let m = builder.build();
+
+        let http = m
+            .intercept(&"http://example.com".parse().unwrap())
+            .expect("http proxy from env");
+        assert_eq!(http.uri().to_string(), "http://env-proxy:3128/");
+
+        let https = m
+            .intercept(&"https://example.com".parse().unwrap())
+            .expect("https proxy from env");
+        assert_eq!(https.uri().to_string(), "http://env-proxy:3129/");
     }
 
     #[test]
